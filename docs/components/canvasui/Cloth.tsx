@@ -1,12 +1,6 @@
 "use client";
 
-import {
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { createRectCache } from "../rect-cache";
 
@@ -37,19 +31,10 @@ export interface ClothOptions {
   shadow?: number;
   /** Corner radius of the fabric in CSS pixels. */
   cornerRadius?: number;
-  /** Fabric color behind transparent content as RGB in the 0 to 1 range, or "auto" to sample the page background. */
+  /** Fabric color as RGB in the 0 to 1 range, or "auto" to sample the page background. */
   backing?: [number, number, number] | "auto";
   /** Perspective focal length in CSS pixels. Lower exaggerates the 3D depth. */
   perspective?: number;
-}
-
-export interface ClothElements {
-  /** Canvas with layoutsubtree that hosts the HTML content. */
-  source: HTMLCanvasElement;
-  /** The element inside the source canvas that gets captured. */
-  content: HTMLElement;
-  /** Canvas the WebGL effect renders to. */
-  output: HTMLCanvasElement;
 }
 
 export interface ClothInstance {
@@ -78,15 +63,6 @@ const DEFAULTS: Required<ClothOptions> = {
   perspective: 1200,
 };
 
-type PaintableCanvas = HTMLCanvasElement & {
-  onpaint?: (() => void) | null;
-  requestPaint?: () => void;
-};
-
-type ElementImageContext = CanvasRenderingContext2D & {
-  drawElementImage?: (element: Element, x: number, y: number) => void;
-};
-
 const CLOTH_VERT = `#version 300 es
 precision highp float;
 layout(location = 0) in vec2 aGrid;
@@ -96,13 +72,11 @@ uniform vec2 uRes;
 uniform vec2 uOut;
 uniform float uBleed;
 uniform float uFocal;
-out vec2 vUv;
 out vec3 vNormal;
 out float vFold;
 out vec2 vLocal;
 
 void main () {
-  vUv = aGrid;
   float z = aData.x;
   vec2 nxy = aData.yz;
   vNormal = vec3(nxy, sqrt(max(1.0 - dot(nxy, nxy), 0.04)));
@@ -126,13 +100,10 @@ float fabricDist (vec2 p, vec2 size, float radius) {
 
 const CLOTH_FRAG = `#version 300 es
 precision highp float;
-in vec2 vUv;
 in vec3 vNormal;
 in float vFold;
 in vec2 vLocal;
 out vec4 outColor;
-uniform sampler2D uContent;
-uniform float uMaxX;
 uniform float uLight;
 uniform float uSheen;
 uniform vec3 uBacking;
@@ -142,9 +113,7 @@ uniform float uDark;
 ${SDF_SNIPPET}
 
 void main () {
-  vec2 uv = clamp(vUv, vec2(0.001), vec2(uMaxX - 0.001, 0.999));
-  vec4 tex = texture(uContent, uv);
-  vec3 fabric = mix(uBacking, tex.rgb, tex.a);
+  vec3 fabric = uBacking;
 
   vec3 n = normalize(vNormal);
   vec3 lightDir = normalize(vec3(-0.3, 0.42, 0.86));
@@ -228,31 +197,12 @@ const STIFFNESS = 0.55;
 const FORCE_GAIN = 5.0;
 const BLEED = 48;
 
-export function supportsHtmlInCanvas(): boolean {
-  if (typeof document === "undefined") return false;
-  const probe = document.createElement("canvas") as PaintableCanvas;
-  const ctx = probe.getContext("2d") as ElementImageContext | null;
-  return Boolean(
-    ctx &&
-    typeof ctx.drawElementImage === "function" &&
-    typeof probe.requestPaint === "function",
-  );
-}
-
 export function createCloth(
-  elements: ClothElements,
+  output: HTMLCanvasElement,
   options: ClothOptions = {},
 ): ClothInstance | null {
   const config = { ...DEFAULTS, ...options };
-  const { source, content, output } = elements;
-  const wrapper = (output.parentElement ?? output) as HTMLElement;
-  output.style.top = `${-BLEED}px`;
-  output.style.left = `${-BLEED}px`;
-  output.style.right = `${-BLEED}px`;
-  output.style.bottom = `${-BLEED}px`;
-  output.style.width = `calc(100% + ${BLEED * 2}px)`;
-  output.style.height = `calc(100% + ${BLEED * 2}px)`;
-
+  const wrapper = output.parentElement ?? output;
   const gl = output.getContext("webgl2", {
     alpha: true,
     depth: false,
@@ -261,21 +211,6 @@ export function createCloth(
     premultipliedAlpha: true,
   });
   if (!gl || gl.isContextLost()) return null;
-
-  const sourceCtx = source.getContext("2d") as ElementImageContext | null;
-  const paintable = source as PaintableCanvas;
-  const htmlInCanvas = Boolean(
-    sourceCtx &&
-    typeof sourceCtx.drawElementImage === "function" &&
-    typeof paintable.requestPaint === "function",
-  );
-
-  let wake = () => {};
-  let capture = () => {};
-
-  if (htmlInCanvas) {
-    paintable.onpaint = () => capture();
-  }
 
   function compile(type: number, text: string): WebGLShader {
     const shader = gl!.createShader(type)!;
@@ -353,45 +288,6 @@ export function createCloth(
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, gridIndices, gl.STATIC_DRAW);
   gl.bindVertexArray(null);
 
-  const contentTexture = gl.createTexture()!;
-  gl.bindTexture(gl.TEXTURE_2D, contentTexture);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  gl.texImage2D(
-    gl.TEXTURE_2D,
-    0,
-    gl.RGBA,
-    1,
-    1,
-    0,
-    gl.RGBA,
-    gl.UNSIGNED_BYTE,
-    new Uint8Array([0, 0, 0, 0]),
-  );
-
-  let contentMaxX = 1;
-
-  capture = () => {
-    if (!htmlInCanvas) return;
-    try {
-      sourceCtx!.reset();
-      sourceCtx!.drawElementImage!(content, 0, 0);
-      gl!.bindTexture(gl!.TEXTURE_2D, contentTexture);
-      gl!.texImage2D(
-        gl!.TEXTURE_2D,
-        0,
-        gl!.RGBA,
-        gl!.RGBA,
-        gl!.UNSIGNED_BYTE,
-        source,
-      );
-      sourceCtx!.reset();
-      wake();
-    } catch {}
-  };
-
   function syncCanvasSize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.round(output.clientWidth * dpr));
@@ -399,19 +295,6 @@ export function createCloth(
     if (output.width !== width || output.height !== height) {
       output.width = width;
       output.height = height;
-    }
-    contentMaxX = Math.min(
-      1,
-      Math.max(0.05, content.clientWidth / Math.max(wrapper.clientWidth, 1)),
-    );
-    if (htmlInCanvas) {
-      const cssWidth = Math.max(1, Math.round(source.clientWidth));
-      const cssHeight = Math.max(1, Math.round(source.clientHeight));
-      if (source.width !== cssWidth * dpr || source.height !== cssHeight * dpr) {
-        source.width = cssWidth * dpr;
-        source.height = cssHeight * dpr;
-      }
-      paintable.requestPaint!();
     }
   }
 
@@ -456,8 +339,7 @@ export function createCloth(
     const drift = 1.8 * Math.sin(0.23 * t);
     for (let b = 0; b < NODES; b++) {
       rowForce[b] =
-        Math.sin(kb1 * b - w1 * t + drift) +
-        0.45 * Math.sin(kb2 * b + w2 * t * 0.8 + 3.0);
+        Math.sin(kb1 * b - w1 * t + drift) + 0.45 * Math.sin(kb2 * b + w2 * t * 0.8 + 3.0);
     }
     for (let a = 0; a < NODES; a++) {
       colForce[a] = (0.7 + 0.3 * Math.sin(ka * a - 1.7 * t)) * hangCurve[a];
@@ -609,12 +491,7 @@ export function createCloth(
         const dzdx = (zField[r] - zField[l]) / (2 * cellW);
         const dzdy = (zField[down + x] - zField[up + x]) / (2 * cellH);
         const inv = 1 / Math.hypot(dzdx, dzdy, 1);
-        const curve =
-          zField[l] +
-          zField[r] +
-          zField[up + x] +
-          zField[down + x] -
-          4 * zField[i];
+        const curve = zField[l] + zField[r] + zField[up + x] + zField[down + x] - 4 * zField[i];
         let fold = 1 - curve * 0.01;
         if (fold < 0.86) fold = 0.86;
         else if (fold > 1.06) fold = 1.06;
@@ -641,7 +518,7 @@ export function createCloth(
     }
     backingRgb = [1, 1, 1];
     if (probeCtx) {
-      let el: Element | null = content;
+      let el: Element | null = wrapper;
       while (el) {
         const bg = getComputedStyle(el).backgroundColor;
         if (bg && bg !== "transparent") {
@@ -673,8 +550,7 @@ export function createCloth(
     const light = Math.min(Math.max(config.light, 0), 1);
     const radius = Math.max(config.cornerRadius, 0);
     const shadowAlpha = Math.min(Math.max(config.shadow, 0), 1);
-    const lum =
-      0.299 * backingRgb[0] + 0.587 * backingRgb[1] + 0.114 * backingRgb[2];
+    const lum = 0.299 * backingRgb[0] + 0.587 * backingRgb[1] + 0.114 * backingRgb[2];
     const dark = Math.min(Math.max((0.5 - lum) / 0.35, 0), 1);
 
     gl!.bindFramebuffer(gl!.FRAMEBUFFER, null);
@@ -700,24 +576,15 @@ export function createCloth(
     gl!.drawElements(gl!.TRIANGLES, gridIndices.length, gl!.UNSIGNED_INT, 0);
 
     gl!.useProgram(cloth.program);
-    gl!.activeTexture(gl!.TEXTURE0);
-    gl!.bindTexture(gl!.TEXTURE_2D, contentTexture);
-    gl!.uniform1i(cloth.uniforms.uContent, 0);
     gl!.uniform2f(cloth.uniforms.uRes, resW, resH);
     gl!.uniform2f(cloth.uniforms.uOut, outW, outH);
     gl!.uniform1f(cloth.uniforms.uBleed, BLEED);
     gl!.uniform1f(cloth.uniforms.uFocal, Math.max(config.perspective, 200));
-    gl!.uniform1f(cloth.uniforms.uMaxX, contentMaxX);
     gl!.uniform1f(cloth.uniforms.uLight, light);
     gl!.uniform1f(cloth.uniforms.uSheen, Math.max(config.sheen, 0));
     gl!.uniform1f(cloth.uniforms.uRadius, radius);
     gl!.uniform1f(cloth.uniforms.uDark, dark);
-    gl!.uniform3f(
-      cloth.uniforms.uBacking,
-      backingRgb[0],
-      backingRgb[1],
-      backingRgb[2],
-    );
+    gl!.uniform3f(cloth.uniforms.uBacking, backingRgb[0], backingRgb[1], backingRgb[2]);
     gl!.drawElements(gl!.TRIANGLES, gridIndices.length, gl!.UNSIGNED_INT, 0);
     gl!.bindVertexArray(null);
   }
@@ -756,10 +623,8 @@ export function createCloth(
       touch.s += (sTarget - touch.s) * Math.min(delta * sRate, 1);
 
       const omega = 14;
-      touch.vx +=
-        ((pointer.x - touch.x) * omega * omega - 2 * omega * touch.vx) * delta;
-      touch.vy +=
-        ((pointer.y - touch.y) * omega * omega - 2 * omega * touch.vy) * delta;
+      touch.vx += ((pointer.x - touch.x) * omega * omega - 2 * omega * touch.vx) * delta;
+      touch.vy += ((pointer.y - touch.y) * omega * omega - 2 * omega * touch.vy) * delta;
       touch.x += touch.vx * delta;
       touch.y += touch.vy * delta;
       touchImprint(delta, width, height);
@@ -774,10 +639,7 @@ export function createCloth(
     composeVertices(width, height);
     render();
 
-    if (
-      reducedMotion ||
-      (config.wind <= 0.001 && fieldEnergy < 0.004 && touch.s < 0.01)
-    ) {
+    if (reducedMotion || (config.wind <= 0.001 && fieldEnergy < 0.004 && touch.s < 0.01)) {
       running = false;
       return;
     }
@@ -785,14 +647,12 @@ export function createCloth(
   }
 
   function start() {
-    if (!htmlInCanvas) return;
     if (destroyed || running || !visible) return;
     running = true;
     lastTime = performance.now();
     raf = requestAnimationFrame(frame);
   }
 
-  wake = start;
   start();
 
   function onMotionChange() {
@@ -825,7 +685,6 @@ export function createCloth(
     start();
   });
   observer.observe(output);
-  observer.observe(content);
 
   const intersection = new IntersectionObserver((entries) => {
     visible = entries[entries.length - 1]?.isIntersecting ?? true;
@@ -838,7 +697,6 @@ export function createCloth(
   const rectCache = createRectCache(wrapper);
 
   function onPointerMove(event: PointerEvent) {
-    if (!htmlInCanvas) return;
     const rect = rectCache.current;
     const x = event.clientX - rect.left;
     const y = event.clientY - rect.top;
@@ -863,11 +721,7 @@ export function createCloth(
 
   return {
     setOptions(next) {
-      if (
-        !Object.entries(next).some(
-          ([key, value]) => config[key as keyof ClothOptions] !== value,
-        )
-      )
+      if (!Object.entries(next).some(([key, value]) => config[key as keyof ClothOptions] !== value))
         return;
       Object.assign(config, next);
       syncBacking();
@@ -889,7 +743,6 @@ export function createCloth(
       motionQuery.removeEventListener("change", onMotionChange);
       listenTarget.removeEventListener("pointermove", onPointerMove);
       listenTarget.removeEventListener("pointerleave", onPointerLeave);
-      gl!.deleteTexture(contentTexture);
       gl!.deleteProgram(cloth.program);
       gl!.deleteShader(cloth.vert);
       gl!.deleteShader(cloth.frag);
@@ -901,7 +754,6 @@ export function createCloth(
       gl!.deleteBuffer(offsetBuffer);
       gl!.deleteBuffer(indexBuffer);
       gl!.deleteVertexArray(clothVao);
-      if (htmlInCanvas) paintable.onpaint = null;
     },
   };
 }
@@ -912,97 +764,50 @@ export interface ClothProps extends ClothOptions {
   style?: React.CSSProperties;
 }
 
-const emptySubscribe = () => () => {};
-
 export function Cloth({ children, className, style, ...options }: ClothProps) {
-  const sourceRef = useRef<HTMLCanvasElement>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
   const outputRef = useRef<HTMLCanvasElement>(null);
   const instanceRef = useRef<ClothInstance | null>(null);
   const [initialOptions] = useState(options);
-  const [failed, setFailed] = useState(false);
-
-  const supported = useSyncExternalStore(
-    emptySubscribe,
-    supportsHtmlInCanvas,
-    () => false,
-  );
-  const native = supported && !failed;
 
   useEffect(() => {
-    const source = sourceRef.current;
-    const content = contentRef.current;
     const output = outputRef.current;
-    if (!source || !content || !output) return;
-    instanceRef.current = createCloth(
-      { source, content, output },
-      initialOptions,
-    );
-    if (native && !instanceRef.current) setFailed(true);
+    if (!output) return;
+    instanceRef.current = createCloth(output, initialOptions);
     return () => {
       instanceRef.current?.destroy();
       instanceRef.current = null;
     };
-  }, [initialOptions, native]);
+  }, [initialOptions]);
 
   useEffect(() => {
     instanceRef.current?.setOptions(options);
   });
 
   return (
-    <div className={className} style={{ position: "relative", ...style }}>
-      <canvas
-        ref={sourceRef}
-        // @ts-expect-error experimental html-in-canvas attribute
-        layoutsubtree="true"
-        suppressHydrationWarning
-        style={
-          native
-            ? { position: "absolute", inset: 0, width: "100%", height: "100%" }
-            : { display: "none" }
-        }
-      >
-        {native ? (
-          <div
-            ref={contentRef}
-            style={{
-              position: "relative",
-              width: "100%",
-              height: "100%",
-              overflow: "hidden",
-            }}
-          >
-            {children}
-          </div>
-        ) : null}
-      </canvas>
-      {!native ? (
-        <div
-          ref={contentRef}
-          style={{
-            position: "relative",
-            width: "100%",
-            height: "100%",
-            overflow: "hidden",
-          }}
-        >
-          {children}
-        </div>
-      ) : null}
+    <div className={className} style={{ position: "relative", overflow: "clip", ...style }}>
       <canvas
         ref={outputRef}
         aria-hidden
         style={{
           position: "absolute",
-          inset: 0,
-          width: "100%",
-          height: "100%",
+          inset: -BLEED,
+          width: `calc(100% + ${BLEED * 2}px)`,
+          height: `calc(100% + ${BLEED * 2}px)`,
           pointerEvents: "none",
         }}
       />
+      <div
+        style={{
+          position: "relative",
+          width: "100%",
+          height: "100%",
+          overflow: "hidden",
+        }}
+      >
+        {children}
+      </div>
     </div>
   );
 }
-
 
 export default Cloth;
